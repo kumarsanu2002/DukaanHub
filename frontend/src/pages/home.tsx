@@ -136,14 +136,10 @@ export function HomePage() {
             ))}
           </div>
 
-          <div className="relative mt-8 overflow-hidden rounded-2xl border border-primary/15 bg-gradient-to-br from-primary/[0.07] via-card to-card p-5 shadow-soft sm:p-7">
-            <div
-              className="pointer-events-none absolute -right-16 -top-16 h-48 w-48 rounded-full bg-primary/10 blur-3xl"
-              aria-hidden="true"
-            />
-            <div className="relative flex flex-wrap items-center justify-between gap-3">
+          <div className="mt-8 rounded-2xl border bg-muted/40 p-5 sm:p-7">
+            <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-3">
-                <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-primary text-primary-foreground shadow-soft">
+                <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
                   <Sparkles className="h-5 w-5" aria-hidden="true" />
                 </span>
                 <div>
@@ -153,17 +149,17 @@ export function HomePage() {
                   </p>
                 </div>
               </div>
-              <Badge variant="default" className="bg-primary/10">
+              <Badge variant="default">
                 <Check className="h-3.5 w-3.5" aria-hidden="true" />
                 Included in all plans
               </Badge>
             </div>
 
-            <ul className="relative mt-5 grid gap-3 sm:grid-cols-2">
+            <ul className="mt-5 grid gap-3 sm:grid-cols-2">
               {alsoIncluded.map((item) => (
                 <li
                   key={item.label}
-                  className="flex items-center gap-3 rounded-xl border border-border/70 bg-card px-3.5 py-3 text-sm font-medium shadow-sm transition-colors hover:border-primary/30"
+                  className="flex items-center gap-3 rounded-xl border border-border/80 bg-background px-3.5 py-3 text-sm font-medium transition-colors hover:border-primary/30"
                 >
                   <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
                     <item.icon className="h-4 w-4" aria-hidden="true" />
