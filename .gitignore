@@ -1,0 +1,16 @@
+node_modules/
+dist/
+build/
+coverage/
+*.log
+.env
+.env.*
+!.env.example
+.DS_Store
+.pgdata/
+frontend/dev-dist/
+backend/uploads/
+uploads/
+backend/prisma/*.db
+*.tsbuildinfo
+review/

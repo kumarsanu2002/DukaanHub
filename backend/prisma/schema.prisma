@@ -1,0 +1,964 @@
+// DukaanHub data model.
+// PostgreSQL + PostGIS. Shop coordinates are stored as decimal lat/lng for
+// portability; the optional PostGIS migration (prisma/sql/001_postgis.sql)
+// adds a geography(Point,4326) column, a trigger to keep it in sync and a
+// GiST index used by nearby-shop queries.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ---------------------------------------------------------------------------
+// Enums
+// ---------------------------------------------------------------------------
+
+enum Role {
+  CUSTOMER
+  SHOP_OWNER
+  STAFF
+  SUPER_ADMIN
+}
+
+enum ShopStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  SUSPENDED
+}
+
+enum PlanInterval {
+  MONTHLY
+  YEARLY
+}
+
+enum SubscriptionStatus {
+  PENDING
+  ACTIVE
+  PAST_DUE
+  EXPIRED
+  CANCELLED
+}
+
+enum SubscriptionPaymentStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  CANCELLED
+}
+
+enum SubscriptionPaymentMethod {
+  MANUAL
+  RAZORPAY
+}
+
+enum OrderStatus {
+  PENDING
+  ACCEPTED
+  REJECTED
+  PREPARING
+  READY_FOR_PICKUP
+  OUT_FOR_DELIVERY
+  DELIVERED
+  CANCELLED
+}
+
+enum PaymentStatus {
+  UNPAID
+  VERIFICATION_PENDING
+  PAID
+  REJECTED
+  REFUNDED
+}
+
+enum DeliveryMethod {
+  PICKUP
+  DELIVERY
+}
+
+enum DeliveryStatus {
+  PENDING
+  ASSIGNED
+  OUT_FOR_DELIVERY
+  DELIVERED
+  FAILED
+}
+
+enum StaffRole {
+  MANAGER
+  ORDER_MANAGER
+  DELIVERY
+}
+
+enum CouponType {
+  PERCENT
+  FIXED
+}
+
+// A shop is a product shop, a clinic or a salon. Clinics and salons get a
+// profile, time slots and bookings on top of the same shop record and approval
+// flow. Salons add a service list and can ask for a UPI payment proof.
+enum ShopKind {
+  SHOP
+  CLINIC
+  SALON
+}
+
+// How a salon collects the fee. Clinics always collect at the clinic.
+enum BookingPaymentMode {
+  PAY_AT_VENUE
+  UPI_PROOF
+}
+
+enum SlotStatus {
+  OPEN
+  BOOKED
+  BLOCKED
+}
+
+enum BookingStatus {
+  PENDING
+  CONFIRMED
+  COMPLETED
+  CANCELLED
+  REJECTED
+  NO_SHOW
+}
+
+// ---------------------------------------------------------------------------
+// Identity
+// ---------------------------------------------------------------------------
+
+model User {
+  id              String    @id @default(cuid())
+  email           String    @unique
+  phone           String?   @unique
+  passwordHash    String
+  fullName        String
+  avatarUrl       String?
+  isActive        Boolean   @default(true)
+  emailVerifiedAt DateTime?
+  lastLoginAt     DateTime?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+  deletedAt       DateTime?
+
+  roles           UserRole[]
+  refreshTokens   RefreshToken[]
+  addresses       CustomerAddress[]
+  cart            Cart?
+  orders          Order[]             @relation("CustomerOrders")
+  reviews         Review[]
+  favorites       FavoriteShop[]
+  notifications   Notification[]
+  staffOf         Staff[]
+  auditLogs       AuditLog[]
+  ownedShops      Shop[]              @relation("ShopOwner")
+  verifiedPayments Payment[]          @relation("PaymentVerifier")
+  verifiedSubscriptions ShopSubscription[] @relation("SubscriptionVerifier")
+  submittedSubscriptionPayments SubscriptionPayment[] @relation("SubscriptionPayer")
+  reviewedSubscriptionPayments SubscriptionPayment[] @relation("SubscriptionPaymentReviewer")
+  pushSubscriptions PushSubscription[]
+  accountTokens   AccountToken[]
+  bookings        Booking[]           @relation("PatientBookings")
+
+  @@index([deletedAt])
+}
+
+model UserRole {
+  id        String   @id @default(cuid())
+  userId    String
+  role      Role
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, role])
+  @@index([role])
+}
+
+// One-time link tokens for email verification and password reset. Only the
+// hash is stored; the raw token is sent by email.
+model AccountToken {
+  id        String    @id @default(cuid())
+  userId    String
+  type      String
+  tokenHash String    @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, type])
+}
+
+model RefreshToken {
+  id            String    @id @default(cuid())
+  userId        String
+  tokenHash     String    @unique
+  expiresAt     DateTime
+  revokedAt     DateTime?
+  replacedByHash String?
+  createdByIp   String?
+  userAgent     String?
+  createdAt     DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
+}
+
+// ---------------------------------------------------------------------------
+// Shops and tenancy
+// ---------------------------------------------------------------------------
+
+model Shop {
+  id              String     @id @default(cuid())
+  ownerId         String
+  kind            ShopKind   @default(SHOP)
+  name            String
+  slug            String     @unique
+  description     String?
+  logoUrl         String?
+  bannerUrl       String?
+  phone           String?
+  email           String?
+  addressLine1    String?
+  addressLine2    String?
+  city            String?
+  state           String?
+  postalCode      String?
+  latitude        Decimal?   @db.Decimal(10, 7)
+  longitude       Decimal?   @db.Decimal(10, 7)
+  openingHours    Json?
+  status          ShopStatus @default(PENDING)
+  rejectionReason String?
+  isFeatured      Boolean    @default(false)
+  isVerified      Boolean    @default(false)
+  pickupEnabled   Boolean    @default(true)
+  deliveryEnabled Boolean    @default(true)
+  deliveryFee     Decimal    @default(0) @db.Decimal(10, 2)
+  minOrderAmount  Decimal    @default(0) @db.Decimal(10, 2)
+  upiId           String?
+  upiName         String?
+  upiQrUrl        String?
+  ratingAvg       Decimal    @default(0) @db.Decimal(3, 2)
+  ratingCount     Int        @default(0)
+  createdAt       DateTime   @default(now())
+  updatedAt       DateTime   @updatedAt
+  deletedAt       DateTime?
+
+  owner           User                    @relation("ShopOwner", fields: [ownerId], references: [id])
+  categories      ShopCategoryMapping[]
+  subscription    ShopSubscription?
+  subscriptionPayments SubscriptionPayment[]
+  theme           ShopTheme?
+  themeRevisions  ShopThemeRevision[]
+  banners         ShopBanner[]
+  productCategories ProductCategory[]
+  products        Product[]
+  orders          Order[]
+  payments        Payment[]
+  deliveries      Delivery[]
+  reviews         Review[]
+  favorites       FavoriteShop[]
+  coupons         Coupon[]
+  staff           Staff[]
+  auditLogs       AuditLog[]
+  clinicProfile   ClinicProfile?
+  clinicSlots     ClinicSlot[]
+  bookings        Booking[]
+  bookingServices BookingService[]
+
+  @@index([status, city])
+  @@index([latitude, longitude])
+  @@index([ownerId])
+  @@index([deletedAt])
+}
+
+model ShopCategory {
+  id          String   @id @default(cuid())
+  name        String
+  slug        String   @unique
+  icon        String?
+  description String?
+  sortOrder   Int      @default(0)
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  shops ShopCategoryMapping[]
+
+  @@index([isActive, sortOrder])
+}
+
+model ShopCategoryMapping {
+  shopId     String
+  categoryId String
+  createdAt  DateTime @default(now())
+
+  shop     Shop         @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  category ShopCategory @relation(fields: [categoryId], references: [id], onDelete: Cascade)
+
+  @@id([shopId, categoryId])
+  @@index([categoryId])
+}
+
+model Staff {
+  id          String    @id @default(cuid())
+  shopId      String
+  userId      String
+  role        StaffRole @default(ORDER_MANAGER)
+  permissions Json?
+  isActive    Boolean   @default(true)
+  invitedAt   DateTime  @default(now())
+  acceptedAt  DateTime?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  shop              Shop       @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  user              User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  assignedDeliveries Delivery[] @relation("DeliveryAssignee")
+
+  @@unique([shopId, userId])
+  @@index([userId, isActive])
+}
+
+// ---------------------------------------------------------------------------
+// Subscription billing
+// ---------------------------------------------------------------------------
+
+model SubscriptionPlan {
+  id           String   @id @default(cuid())
+  name         String
+  slug         String   @unique
+  description  String?
+  priceMonthly Decimal    @db.Decimal(10, 2)
+  priceYearly  Decimal    @db.Decimal(10, 2)
+  billingCycle PlanInterval @default(MONTHLY)
+  productLimit Int?
+  staffLimit   Int?
+  features     Json     @default("[]")
+  isActive     Boolean  @default(true)
+  isPopular    Boolean  @default(false)
+  sortOrder    Int      @default(0)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  subscriptions ShopSubscription[]
+  payments      SubscriptionPayment[]
+
+  @@index([isActive, sortOrder])
+}
+
+model ShopSubscription {
+  id              String             @id @default(cuid())
+  shopId          String             @unique
+  planId          String
+  status          SubscriptionStatus @default(PENDING)
+  billingCycle    PlanInterval       @default(MONTHLY)
+  startsAt        DateTime?
+  endsAt          DateTime?
+  graceEndsAt     DateTime?
+  amount          Decimal            @db.Decimal(10, 2)
+  paymentRef      String?
+  paymentProofUrl String?
+  submittedAt     DateTime?
+  verifiedAt      DateTime?
+  verifiedById    String?
+  rejectionReason String?
+  createdAt       DateTime           @default(now())
+  updatedAt       DateTime           @updatedAt
+
+  shop       Shop             @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  plan       SubscriptionPlan @relation(fields: [planId], references: [id])
+  verifiedBy User?            @relation("SubscriptionVerifier", fields: [verifiedById], references: [id])
+
+  @@index([status, endsAt])
+  @@index([planId])
+}
+
+// Plan payment attempts for a shop. Razorpay (UPI) rows are confirmed by signature
+// verification or the Razorpay webhook. MANUAL rows are legacy UPI payments that
+// an admin still approves or rejects by hand.
+model SubscriptionPayment {
+  id               String                    @id @default(cuid())
+  shopId           String
+  planId           String
+  billingCycle     PlanInterval              @default(MONTHLY)
+  amount           Decimal                   @db.Decimal(10, 2)
+  method           SubscriptionPaymentMethod @default(MANUAL)
+  gatewayOrderId   String?                   @unique
+  gatewayPaymentId String?                   @unique
+  paymentRef       String?
+  proofUrl         String?
+  status           SubscriptionPaymentStatus @default(PENDING)
+  submittedById   String
+  submittedAt     DateTime                  @default(now())
+  reviewedById    String?
+  reviewedAt      DateTime?
+  rejectionReason String?
+  periodStartsAt  DateTime?
+  periodEndsAt    DateTime?
+  createdAt       DateTime                  @default(now())
+  updatedAt       DateTime                  @updatedAt
+
+  shop        Shop             @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  plan        SubscriptionPlan @relation(fields: [planId], references: [id])
+  submittedBy User             @relation("SubscriptionPayer", fields: [submittedById], references: [id])
+  reviewedBy  User?            @relation("SubscriptionPaymentReviewer", fields: [reviewedById], references: [id], onDelete: SetNull)
+
+  @@index([shopId, status])
+  @@index([status, submittedAt])
+}
+
+// ---------------------------------------------------------------------------
+// Storefront customization (validated JSON only)
+// ---------------------------------------------------------------------------
+
+model ShopTheme {
+  id          String    @id @default(cuid())
+  shopId      String    @unique
+  config      Json
+  revision    Int       @default(1)
+  isPublished Boolean   @default(false)
+  publishedAt DateTime?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  shop Shop @relation(fields: [shopId], references: [id], onDelete: Cascade)
+}
+
+model ShopThemeRevision {
+  id          String   @id @default(cuid())
+  shopId      String
+  revision    Int
+  config      Json
+  createdById String?
+  createdAt   DateTime @default(now())
+
+  shop Shop @relation(fields: [shopId], references: [id], onDelete: Cascade)
+
+  @@unique([shopId, revision])
+}
+
+model ShopBanner {
+  id        String   @id @default(cuid())
+  shopId    String
+  imageUrl  String
+  title     String?
+  linkUrl   String?
+  sortOrder Int      @default(0)
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  shop Shop @relation(fields: [shopId], references: [id], onDelete: Cascade)
+
+  @@index([shopId, sortOrder])
+}
+
+// ---------------------------------------------------------------------------
+// Catalog
+// ---------------------------------------------------------------------------
+
+model ProductCategory {
+  id        String   @id @default(cuid())
+  shopId    String
+  name      String
+  slug      String
+  sortOrder Int      @default(0)
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  shop     Shop      @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  products Product[]
+
+  @@unique([shopId, slug])
+  @@index([shopId, isActive])
+}
+
+model Product {
+  id             String    @id @default(cuid())
+  shopId         String
+  categoryId     String?
+  name           String
+  slug           String
+  description    String?
+  price          Decimal   @db.Decimal(10, 2)
+  compareAtPrice Decimal?  @db.Decimal(10, 2)
+  sku            String?
+  stockQuantity  Int       @default(0)
+  trackInventory Boolean   @default(true)
+  taxPercent     Decimal   @default(0) @db.Decimal(5, 2)
+  isActive       Boolean   @default(true)
+  isFeatured     Boolean   @default(false)
+  ratingAvg      Decimal   @default(0) @db.Decimal(3, 2)
+  ratingCount    Int       @default(0)
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+  deletedAt      DateTime?
+
+  shop       Shop             @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  category   ProductCategory? @relation(fields: [categoryId], references: [id], onDelete: SetNull)
+  images     ProductImage[]
+  variants   ProductVariant[]
+  orderItems OrderItem[]
+  cartItems  CartItem[]
+
+  @@unique([shopId, slug])
+  @@index([shopId, isActive, deletedAt])
+  @@index([name])
+}
+
+model ProductImage {
+  id        String @id @default(cuid())
+  productId String
+  url       String
+  alt       String?
+  sortOrder Int    @default(0)
+
+  product Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@index([productId, sortOrder])
+}
+
+model ProductVariant {
+  id            String  @id @default(cuid())
+  productId     String
+  name          String
+  value         String
+  price         Decimal? @db.Decimal(10, 2)
+  stockQuantity Int      @default(0)
+  sku           String?
+
+  product Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@unique([productId, name, value])
+}
+
+// ---------------------------------------------------------------------------
+// Customers
+// ---------------------------------------------------------------------------
+
+model CustomerAddress {
+  id            String    @id @default(cuid())
+  userId        String
+  label         String    @default("Home")
+  recipientName String
+  phone         String
+  line1         String
+  line2         String?
+  city          String
+  state         String
+  postalCode    String
+  latitude      Decimal?  @db.Decimal(10, 7)
+  longitude     Decimal?  @db.Decimal(10, 7)
+  isDefault     Boolean   @default(false)
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+  deletedAt     DateTime?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, deletedAt])
+}
+
+model FavoriteShop {
+  id        String   @id @default(cuid())
+  userId    String
+  shopId    String
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  shop Shop @relation(fields: [shopId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, shopId])
+}
+
+// ---------------------------------------------------------------------------
+// Cart
+// ---------------------------------------------------------------------------
+
+model Cart {
+  id        String   @id @default(cuid())
+  userId    String   @unique
+  shopId    String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user  User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  items CartItem[]
+}
+
+model CartItem {
+  id        String   @id @default(cuid())
+  cartId    String
+  productId String
+  quantity  Int      @default(1)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  cart    Cart    @relation(fields: [cartId], references: [id], onDelete: Cascade)
+  product Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@unique([cartId, productId])
+}
+
+// ---------------------------------------------------------------------------
+// Orders and payments
+// ---------------------------------------------------------------------------
+
+model Order {
+  id             String          @id @default(cuid())
+  orderNumber    String          @unique
+  customerId     String
+  shopId         String
+  status         OrderStatus     @default(PENDING)
+  paymentStatus  PaymentStatus   @default(UNPAID)
+  deliveryMethod DeliveryMethod  @default(PICKUP)
+  subtotal       Decimal         @db.Decimal(10, 2)
+  taxTotal       Decimal         @default(0) @db.Decimal(10, 2)
+  deliveryFee    Decimal         @default(0) @db.Decimal(10, 2)
+  discountTotal  Decimal         @default(0) @db.Decimal(10, 2)
+  total          Decimal         @db.Decimal(10, 2)
+  couponId       String?
+  customerNote   String?
+  shopNote       String?
+  deliveryAddress Json?
+  placedAt       DateTime        @default(now())
+  acceptedAt     DateTime?
+  completedAt    DateTime?
+  cancelledAt    DateTime?
+  cancelReason   String?
+  createdAt      DateTime        @default(now())
+  updatedAt      DateTime        @updatedAt
+
+  customer  User                 @relation("CustomerOrders", fields: [customerId], references: [id])
+  shop      Shop                 @relation(fields: [shopId], references: [id])
+  coupon    Coupon?              @relation(fields: [couponId], references: [id])
+  items     OrderItem[]
+  payment   Payment?
+  delivery  Delivery?
+  history   OrderStatusHistory[]
+  reviews   Review[]
+
+  @@index([shopId, status, createdAt])
+  @@index([customerId, createdAt])
+  @@index([paymentStatus])
+  // Sales analytics filter one shop by payment status and placed date.
+  @@index([shopId, paymentStatus, placedAt])
+  // Customer insights and orders by status read one shop's orders by date.
+  @@index([shopId, placedAt])
+}
+
+model OrderItem {
+  id           String  @id @default(cuid())
+  orderId      String
+  productId    String?
+  productName  String
+  productSku   String?
+  variantLabel String?
+  imageUrl     String?
+  unitPrice    Decimal @db.Decimal(10, 2)
+  quantity     Int
+  taxPercent   Decimal @default(0) @db.Decimal(5, 2)
+  taxAmount    Decimal @default(0) @db.Decimal(10, 2)
+  lineTotal    Decimal @db.Decimal(10, 2)
+
+  order   Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  product Product? @relation(fields: [productId], references: [id], onDelete: SetNull)
+
+  @@index([orderId])
+}
+
+model OrderStatusHistory {
+  id          String      @id @default(cuid())
+  orderId     String
+  status      OrderStatus
+  note        String?
+  changedById String?
+  createdAt   DateTime    @default(now())
+
+  order Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  @@index([orderId, createdAt])
+}
+
+model Payment {
+  id              String        @id @default(cuid())
+  orderId         String        @unique
+  shopId          String
+  amount          Decimal       @db.Decimal(10, 2)
+  method          String        @default("UPI")
+  status          PaymentStatus @default(UNPAID)
+  upiTransactionRef String?
+  proofUrl        String?
+  submittedAt     DateTime?
+  verifiedAt      DateTime?
+  verifiedById    String?
+  rejectionReason String?
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+
+  order      Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  shop       Shop  @relation(fields: [shopId], references: [id])
+  verifiedBy User? @relation("PaymentVerifier", fields: [verifiedById], references: [id])
+
+  @@index([shopId, status])
+}
+
+model Delivery {
+  id            String         @id @default(cuid())
+  orderId       String         @unique
+  shopId        String
+  method        DeliveryMethod @default(DELIVERY)
+  status        DeliveryStatus @default(PENDING)
+  assigneeStaffId String?
+  assigneeName  String?
+  assigneePhone String?
+  trackingNote  String?
+  deliveredAt   DateTime?
+  createdAt     DateTime       @default(now())
+  updatedAt     DateTime       @updatedAt
+
+  order   Order  @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  shop    Shop   @relation(fields: [shopId], references: [id])
+  assignee Staff? @relation("DeliveryAssignee", fields: [assigneeStaffId], references: [id], onDelete: SetNull)
+
+  @@index([shopId, status])
+}
+
+model Review {
+  id           String    @id @default(cuid())
+  shopId       String
+  customerId   String
+  orderId      String?   @unique
+  rating       Int
+  comment      String?
+  ownerReply   String?
+  ownerReplyAt DateTime?
+  isPublished  Boolean   @default(true)
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  shop     Shop   @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  customer User   @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  order    Order? @relation(fields: [orderId], references: [id], onDelete: SetNull)
+
+  @@index([shopId, isPublished, createdAt])
+  @@index([customerId])
+}
+
+model Coupon {
+  id             String     @id @default(cuid())
+  shopId         String
+  code           String
+  type           CouponType @default(PERCENT)
+  value          Decimal    @db.Decimal(10, 2)
+  minOrderAmount Decimal?   @db.Decimal(10, 2)
+  maxUses        Int?
+  usedCount      Int        @default(0)
+  startsAt       DateTime?
+  endsAt         DateTime?
+  isActive       Boolean    @default(true)
+  createdAt      DateTime   @default(now())
+  updatedAt      DateTime   @updatedAt
+
+  shop   Shop    @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  orders Order[]
+
+  @@unique([shopId, code])
+  @@index([shopId, isActive])
+}
+
+// ---------------------------------------------------------------------------
+// Clinics and appointments
+// ---------------------------------------------------------------------------
+
+// One booking profile per clinic or salon shop. The shop carries the address,
+// logo, approval status and subscription; this row carries the details.
+// Clinics read doctorName as the doctor and specialty as the specialty.
+// Salons read doctorName as the stylist and specialty as the service type.
+model ClinicProfile {
+  id                  String             @id @default(cuid())
+  shopId              String             @unique
+  doctorName          String
+  qualification       String?
+  specialty           String
+  registrationNumber  String?
+  bio                 String?
+  consultationFee     Decimal            @default(0) @db.Decimal(10, 2)
+  slotDurationMinutes Int                @default(15)
+  isAcceptingBookings Boolean            @default(true)
+  paymentMode         BookingPaymentMode @default(PAY_AT_VENUE)
+  createdAt           DateTime           @default(now())
+  updatedAt           DateTime           @updatedAt
+
+  shop Shop @relation(fields: [shopId], references: [id], onDelete: Cascade)
+
+  @@index([specialty])
+}
+
+// A service a salon offers, for example a haircut with its own price and
+// duration. A customer can pick many services in one booking.
+model BookingService {
+  id              String   @id @default(cuid())
+  shopId          String
+  name            String
+  price           Decimal  @db.Decimal(10, 2)
+  durationMinutes Int      @default(30)
+  isActive        Boolean  @default(true)
+  sortOrder       Int      @default(0)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  shop  Shop          @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  items BookingItem[]
+
+  @@index([shopId, isActive, sortOrder])
+}
+
+// A bookable time window at a clinic. Only OPEN slots can be reserved. A
+// booked slot keeps the link to its booking so the history stays intact.
+model ClinicSlot {
+  id        String     @id @default(cuid())
+  shopId    String
+  startsAt  DateTime
+  endsAt    DateTime
+  status    SlotStatus @default(OPEN)
+  note      String?
+  createdAt DateTime   @default(now())
+  updatedAt DateTime   @updatedAt
+
+  shop     Shop      @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  bookings Booking[]
+
+  @@unique([shopId, startsAt])
+  @@index([shopId, startsAt])
+  @@index([shopId, status, startsAt])
+}
+
+// A patient reservation. The clinic and doctor details are snapshots so the
+// booking history stays readable after a profile change. The patient always
+// comes from the session; only the owner's clinic can see or change the row.
+model Booking {
+  id            String        @id @default(cuid())
+  bookingNumber String        @unique
+  shopId        String
+  slotId        String
+  patientId     String
+  patientName   String
+  patientPhone  String
+  reason        String?
+  status        BookingStatus @default(PENDING)
+  fee           Decimal       @default(0) @db.Decimal(10, 2)
+  doctorName    String
+  specialty     String
+  startsAt      DateTime
+  endsAt        DateTime
+  clinicNote    String?
+  cancelReason  String?
+  paymentMode   BookingPaymentMode @default(PAY_AT_VENUE)
+  paymentStatus PaymentStatus      @default(UNPAID)
+  paymentRef    String?
+  paymentProofUrl String?
+  paymentSubmittedAt DateTime?
+  paymentVerifiedAt  DateTime?
+  paymentRejectionReason String?
+  bookedAt      DateTime      @default(now())
+  confirmedAt   DateTime?
+  completedAt   DateTime?
+  cancelledAt   DateTime?
+  createdAt     DateTime      @default(now())
+  updatedAt     DateTime      @updatedAt
+
+  shop    Shop       @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  slot    ClinicSlot @relation(fields: [slotId], references: [id], onDelete: Cascade)
+  patient User       @relation("PatientBookings", fields: [patientId], references: [id])
+  items   BookingItem[]
+
+  @@index([slotId])
+  @@index([shopId, status, startsAt])
+  @@index([patientId, startsAt])
+}
+
+// One chosen service on a booking. Name, price and duration are snapshots so
+// the booking stays readable after the salon changes or deletes the service.
+model BookingItem {
+  id              String  @id @default(cuid())
+  bookingId       String
+  serviceId       String?
+  name            String
+  price           Decimal @db.Decimal(10, 2)
+  durationMinutes Int
+
+  booking Booking        @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  service BookingService? @relation(fields: [serviceId], references: [id], onDelete: SetNull)
+
+  @@index([bookingId])
+  @@index([serviceId])
+}
+
+// ---------------------------------------------------------------------------
+// Platform
+// ---------------------------------------------------------------------------
+
+model Notification {
+  id        String    @id @default(cuid())
+  userId    String
+  type      String
+  title     String
+  body      String
+  data      Json?
+  isRead    Boolean   @default(false)
+  readAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, isRead, createdAt])
+}
+
+// Browser push endpoints. One row per browser and user. Endpoint is unique so
+// a re-subscribe updates the keys instead of adding a duplicate.
+model PushSubscription {
+  id        String   @id @default(cuid())
+  userId    String
+  endpoint  String   @unique
+  p256dh    String
+  auth      String
+  userAgent String?
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+model AuditLog {
+  id         String   @id @default(cuid())
+  actorId    String?
+  shopId     String?
+  action     String
+  entityType String
+  entityId   String?
+  metadata   Json?
+  ip         String?
+  userAgent  String?
+  createdAt  DateTime @default(now())
+
+  actor User? @relation(fields: [actorId], references: [id], onDelete: SetNull)
+  shop  Shop? @relation(fields: [shopId], references: [id], onDelete: SetNull)
+
+  @@index([shopId, createdAt])
+  @@index([actorId, createdAt])
+  @@index([entityType, entityId])
+}

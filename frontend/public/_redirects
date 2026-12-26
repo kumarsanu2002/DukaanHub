@@ -1,0 +1,4 @@
+# Cloudflare Pages: public/_worker.js proxies /api/*, /socket.io/*, /uploads/*,
+# /store/*, /sitemap.xml and /robots.txt to API_ORIGIN, and serves index.html
+# for client-side routes. Do not add a /* catch-all here: it would run before
+# the worker and hide the API proxy.
